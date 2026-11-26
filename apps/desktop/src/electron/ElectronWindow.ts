@@ -4,6 +4,7 @@ import * as NodePath from "node:path";
 
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import type * as Cause from "effect/Cause";
+import * as Config from "effect/Config";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -136,6 +137,9 @@ export class ElectronWindow extends Context.Service<
 /** @public */
 export const make = Effect.gen(function* () {
   const platform = yield* HostProcess.Platform;
+  const backgroundSmoke = yield* Config.Boolean("PI_DESK_BACKGROUND_SMOKE").pipe(
+    Config.withDefault(false),
+  );
   // Lazy-load native accessibility on capture reveal to avoid startup cost for other users.
   let windowsForegroundFocus: ReturnType<typeof startWindowsForegroundFocusThread> | undefined;
   const ensureWindowsForegroundFocus = () => {
@@ -284,7 +288,7 @@ export const make = Effect.gen(function* () {
     reveal: Effect.fn("ElectronWindow.reveal")(function (window) {
       return Effect.tryPromise({
         try: async () => {
-          if (window.isDestroyed()) {
+          if (backgroundSmoke || window.isDestroyed()) {
             return;
           }
 
