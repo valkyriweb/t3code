@@ -1249,8 +1249,32 @@ export const make = Effect.gen(function* PortDiscoveryMake() {
     Effect.map((result) => parseProcessTable(result.stdout)),
   );
 
+  /**
+   * Whether the whole group is the thread's, by environment alone (never arguments): each member carries the
+   * thread or hides its environment (an Apple binary such as npm's `sh`), and one at least carries it.
+   */
+  const groupIsThreads = Effect.fn("PortDiscovery.groupIsThreads")(function* (
+    table: ReadonlyMap<number, ProcessTableRow>,
+    group: number,
+    threadId: string,
+  ) {
+    const members = [...table.values()].filter((row) => row.pgid === group).map((row) => row.pid);
+    const environments = yield* readEnvironmentVariables(members, [AGENT_THREAD_ENV, "PATH"]);
+    let carried = false;
+    for (const pid of members) {
+      const variables = environments.get(pid);
+      if (variables === undefined) return false;
+      const thread = variables.get(AGENT_THREAD_ENV);
+      if (thread === threadId) carried = true;
+      else if (thread !== undefined || variables.has("PATH")) return false;
+    }
+    return carried;
+  });
+
+  /** `threadId`: a closed thread's cleanup, which stops only what is that thread's alone. */
   const signalUntilStopped = Effect.fn("PortDiscovery.signalUntilStopped")(function* (
     input: PreviewStopLocalServerInput,
+    threadId?: string,
   ) {
     if (hostPlatform === "win32") {
       return yield* new PreviewStopLocalServerError({ reason: "unsupported" });
@@ -1272,7 +1296,12 @@ export const make = Effect.gen(function* PortDiscoveryMake() {
     });
     agentScanPending = true;
     const listed = (yield* scanOnce()).some(
-      (server) => server.pid === input.pid && server.port === input.port && isOwned(server),
+      (server) =>
+        server.pid === input.pid &&
+        server.port === input.port &&
+        (threadId === undefined
+          ? isOwned(server)
+          : server.agent?.threadId === threadId || server.terminal?.threadId === threadId),
     );
     if (!listed) return yield* new PreviewStopLocalServerError({ reason: "not-found" });
     const table = yield* readProcessTable;
@@ -1284,7 +1313,12 @@ export const make = Effect.gen(function* PortDiscoveryMake() {
       process.pid,
       yield* processLauncher.currentPid,
     );
-    if (group === null) return yield* new PreviewStopLocalServerError({ reason: "shared-group" });
+    if (
+      group === null ||
+      (threadId !== undefined && !(yield* groupIsThreads(table, group, threadId)))
+    ) {
+      return yield* new PreviewStopLocalServerError({ reason: "shared-group" });
+    }
     // False when the whole group already exited.
     const signalGroup = (signal: "SIGTERM" | "SIGKILL") =>
       Effect.suspend(() => {
@@ -1333,7 +1367,12 @@ export const make = Effect.gen(function* PortDiscoveryMake() {
     "PortDiscovery.stopThreadServers",
   )(function* (threadId) {
     if (hostPlatform === "win32") return [];
-    // Read every listener's environment now, since the thread's agent may have settled.
+    // Read every listener's environment now, since the thread's agent may have settled, and again for a pid
+    // once read as no thread's, since a server of this thread may have reused it.
+    yield* Ref.update(
+      agentThreadsRef,
+      (threads) => new Map([...threads].filter(([, owner]) => owner !== null)),
+    );
     agentScanPending = true;
     const owned = (yield* scanOnce()).filter(
       (server) =>
@@ -1343,7 +1382,10 @@ export const make = Effect.gen(function* PortDiscoveryMake() {
     const byPid = [...new Map(owned.map((server) => [server.pid, server])).values()];
     const stopped: Array<DiscoveredLocalServer> = [];
     for (const server of byPid) {
-      const outcome = yield* signalUntilStopped({ pid: server.pid!, port: server.port }).pipe(
+      const outcome = yield* signalUntilStopped(
+        { pid: server.pid!, port: server.port },
+        threadId,
+      ).pipe(
         Effect.as("stopped" as const),
         Effect.catchTags({ PreviewStopLocalServerError: (error) => Effect.succeed(error.reason) }),
       );
