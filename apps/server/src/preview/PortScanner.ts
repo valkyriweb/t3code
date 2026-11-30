@@ -70,6 +70,13 @@ export class PortDiscovery extends Context.Service<
     readonly stopServer: (
       input: PreviewStopLocalServerInput,
     ) => Effect.Effect<void, PreviewStopLocalServerError>;
+    /**
+     * Stops every listed server a thread's agent or terminals started, for a thread that closes:
+     * a server started in the background outlives the shell that launched it.
+     */
+    readonly stopThreadServers: (
+      threadId: string,
+    ) => Effect.Effect<ReadonlyArray<DiscoveredLocalServer>>;
   }
 >()("t3/preview/PortScanner/PortDiscovery") {}
 
@@ -1322,6 +1329,45 @@ export const make = Effect.gen(function* PortDiscoveryMake() {
     // Subscribers see the server leave now rather than on the next poll.
     signalUntilStopped(input).pipe(Effect.andThen(pollIfRetained));
 
+  const stopThreadServers: PortDiscovery["Service"]["stopThreadServers"] = Effect.fn(
+    "PortDiscovery.stopThreadServers",
+  )(function* (threadId) {
+    if (hostPlatform === "win32") return [];
+    // Read every listener's environment now, since the thread's agent may have settled.
+    agentScanPending = true;
+    const owned = (yield* scanOnce()).filter(
+      (server) =>
+        server.pid !== null &&
+        (server.agent?.threadId === threadId || server.terminal?.threadId === threadId),
+    );
+    const byPid = [...new Map(owned.map((server) => [server.pid, server])).values()];
+    const stopped: Array<DiscoveredLocalServer> = [];
+    for (const server of byPid) {
+      const outcome = yield* signalUntilStopped({ pid: server.pid!, port: server.port }).pipe(
+        Effect.as("stopped" as const),
+        Effect.catchTags({ PreviewStopLocalServerError: (error) => Effect.succeed(error.reason) }),
+      );
+      if (outcome === "stopped") {
+        stopped.push(server);
+        yield* Effect.logInfo("stopped a closed thread's server", {
+          threadId,
+          pid: server.pid,
+          port: server.port,
+          processName: server.processName,
+        });
+      } else if (outcome !== "not-found") {
+        yield* Effect.logWarning("could not stop a closed thread's server", {
+          threadId,
+          pid: server.pid,
+          port: server.port,
+          reason: outcome,
+        });
+      }
+    }
+    if (stopped.length > 0) yield* pollIfRetained;
+    return stopped;
+  });
+
   return PortDiscovery.of({
     scan: scanOnce,
     subscribe,
@@ -1331,6 +1377,7 @@ export const make = Effect.gen(function* PortDiscoveryMake() {
     trackAgent,
     watchAgentCommandStops,
     stopServer,
+    stopThreadServers,
   });
 }).pipe(Effect.withSpan("PortDiscovery.make"));
 

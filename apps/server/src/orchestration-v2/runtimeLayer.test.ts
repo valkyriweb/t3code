@@ -102,6 +102,7 @@ import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as DeviceHost from "../device/DeviceHost.ts";
 import * as DeviceService from "../device/DeviceService.ts";
 import * as PreviewManager from "../preview/Manager.ts";
+import * as PortScanner from "../preview/PortScanner.ts";
 import * as TerminalManager from "../terminal/Manager.ts";
 import * as ResourceCleanupService from "./ResourceCleanupService.ts";
 import * as ThreadLaunchService from "./ThreadLaunchService.ts";
@@ -457,6 +458,8 @@ const bootedSimulatorHost = DeviceHost.DeviceHost.of({
   stopAgent: Effect.void,
   stop: Effect.void,
 });
+// What thread teardown closed, in order, so a test sees servers stop after the terminals.
+const threadTeardowns: Array<string> = [];
 const layerResourceCleanupTest = ResourceCleanupService.layer.pipe(
   Layer.provideMerge(layerScheduledTasksTest),
   Layer.provideMerge(
@@ -468,7 +471,17 @@ const layerResourceCleanupTest = ResourceCleanupService.layer.pipe(
   Layer.provide(
     Layer.mergeAll(
       Layer.mock(PreviewManager.PreviewManager)({ close: () => Effect.void }),
-      Layer.mock(TerminalManager.TerminalManager)({ close: () => Effect.void }),
+      Layer.mock(TerminalManager.TerminalManager)({
+        close: ({ threadId }) =>
+          Effect.sync(() => void threadTeardowns.push(`terminals:${threadId}`)),
+      }),
+      Layer.mock(PortScanner.PortDiscovery)({
+        stopThreadServers: (threadId) =>
+          Effect.sync(() => {
+            threadTeardowns.push(`servers:${threadId}`);
+            return [];
+          }),
+      }),
     ),
   ),
 );
@@ -643,7 +656,7 @@ it.layer(layerProjectDeletionTest)("project deletion during thread commands", (i
   );
 
   it.effect.each(["archive", "thread delete", "project delete"] as const)(
-    "%s releases the thread's devices and keeps them booted",
+    "%s releases the thread's devices, stops its servers and keeps the devices booted",
     (lifecycle) =>
       Effect.gen(function* () {
         const projects = yield* ProjectService.ProjectService;
@@ -694,6 +707,9 @@ it.layer(layerProjectDeletionTest)("project deletion during thread commands", (i
         assert.deepEqual(yield* devices.sessionsForThread(threadId), []);
         assert.deepEqual(yield* devices.sessionsForThread(otherThreadId), otherSessions);
         assert.isTrue((yield* devices.state).devices[0]?.booted);
+        const teardown = threadTeardowns.filter((entry) => entry.endsWith(`:${threadId}`));
+        assert.deepEqual(teardown.slice(-2), [`terminals:${threadId}`, `servers:${threadId}`]);
+        assert.notInclude(threadTeardowns, `servers:${otherThreadId}`);
       }),
   );
 

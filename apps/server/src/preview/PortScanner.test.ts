@@ -1,5 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off -- the stop test drives real server processes.
 import * as NodeChildProcess from "node:child_process";
+import * as NodeNet from "node:net";
 
 import { it as effectIt } from "@effect/vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -1306,6 +1307,79 @@ effectIt.live.skipIf(HostProcess.Platform.defaultValue() === "win32")(
       // The shell waits on its job, so it exits once the job has.
       yield* Effect.promise(() => job.exited);
       expect(isRunning(job.pid)).toBe(false);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        layerScanner.pipe(
+          Layer.provide(ProcessRunner.layer),
+          Layer.provide(Layer.mergeAll(NodeServices.layer, FetchHttpClient.layer)),
+        ),
+      ),
+    ),
+);
+
+/**
+ * A real HTML server started the way `nohup <server> &` leaves one: its shell exits at once, so
+ * it runs in a group of its own with no parent but init, carrying only the thread's environment.
+ */
+const backgroundServer = (threadId: string) =>
+  Effect.acquireRelease(
+    Effect.callback<{ readonly pid: number; readonly port: number }>((resume) => {
+      const env = { ...process.env, [PortScanner.AGENT_THREAD_ENV]: threadId };
+      const child = NodeChildProcess.spawn(
+        "bash",
+        ["-c", 'set -m; "$0" -e "$1" &', process.execPath, AGENT_SERVER_SCRIPT],
+        { env, stdio: ["ignore", "pipe", "ignore"] },
+      );
+      child.once("error", (error) => resume(Effect.die(error)));
+      child.stdout?.once("data", (chunk) => {
+        const [pid, port] = String(chunk).trim().split(" ").map(Number);
+        resume(Effect.succeed({ pid: pid!, port: port! }));
+      });
+    }),
+    ({ pid }) =>
+      Effect.sync(() => {
+        try {
+          process.kill(pid, "SIGKILL");
+        } catch {}
+      }),
+  );
+
+const isListening = (port: number) =>
+  Effect.promise(
+    () =>
+      new Promise<boolean>((resolve) => {
+        const socket = NodeNet.connect({ host: "127.0.0.1", port });
+        socket.once("connect", () => {
+          socket.destroy();
+          resolve(true);
+        });
+        socket.once("error", () => resolve(false));
+      }),
+  );
+
+effectIt.live.skipIf(HostProcess.Platform.defaultValue() === "win32")(
+  "stops a closed thread's background servers, and leaves another thread's in the same folder",
+  () =>
+    Effect.gen(function* () {
+      const scanner = yield* PortScanner.PortDiscovery;
+      const closing = yield* backgroundServer("thread-closing");
+      const other = yield* backgroundServer("thread-other");
+
+      const stopped = yield* scanner.stopThreadServers("thread-closing");
+
+      expect(stopped).toEqual([
+        expect.objectContaining({
+          pid: closing.pid,
+          port: closing.port,
+          agent: { threadId: "thread-closing" },
+        }),
+      ]);
+      expect(isRunning(closing.pid)).toBe(false);
+      expect(yield* isListening(closing.port)).toBe(false);
+      expect(isRunning(other.pid)).toBe(true);
+      expect(yield* isListening(other.port)).toBe(true);
+      expect(yield* scanner.stopThreadServers("thread-closing")).toEqual([]);
     }).pipe(
       Effect.scoped,
       Effect.provide(
