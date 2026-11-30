@@ -1258,18 +1258,31 @@ export const make = Effect.gen(function* PortDiscoveryMake() {
     group: number,
     threadId: string,
   ) {
-    const members = [...table.values()].filter((row) => row.pgid === group).map((row) => row.pid);
-    const environments = yield* readEnvironmentVariables(members, [AGENT_THREAD_ENV, "PATH"]);
-    let carried = false;
-    for (const pid of members) {
-      const variables = environments.get(pid);
+    const members = [...table.values()].filter((row) => row.pgid === group);
+    const environments = yield* readEnvironmentVariables(
+      members.map((row) => row.pid),
+      [AGENT_THREAD_ENV, "PATH"],
+    );
+    const owned = new Set<number>();
+    let unmarked: ProcessTableRow[] = [];
+    for (const row of members) {
+      const variables = environments.get(row.pid);
       if (variables === undefined) return false;
       const thread = variables.get(AGENT_THREAD_ENV);
-      if (thread === threadId) carried = true;
-      else if (thread !== undefined || variables.has("PATH") || hostPlatform !== "darwin")
-        return false;
+      if (thread === threadId) owned.add(row.pid);
+      else if (thread !== undefined || variables.has("PATH")) return false;
+      else unmarked.push(row);
     }
-    return carried;
+    if (owned.size === 0) return false;
+    // A member with no environment (macOS hides Apple binaries' environments, such as npm's sh)
+    // counts only as the child of a member already known to be the thread's.
+    while (unmarked.length > 0) {
+      const adopted = unmarked.filter((row) => owned.has(row.ppid));
+      if (adopted.length === 0) return false;
+      for (const row of adopted) owned.add(row.pid);
+      unmarked = unmarked.filter((row) => !owned.has(row.pid));
+    }
+    return true;
   });
 
   /** `threadId`: a closed thread's cleanup, which stops only what is that thread's alone. */

@@ -1326,14 +1326,14 @@ effectIt.live.skipIf(HostProcess.Platform.defaultValue() === "win32")(
  * A server in a process group of its own; with `sharedWith`, another process is in its group too: another
  * thread's, or (null) one with no environment at all.
  */
-const backgroundServer = (threadId: string, sharedWith?: string | null) =>
+const backgroundServer = (threadId: string, sharedWith?: string | null, orphaned = false) =>
   Effect.acquireRelease(
     Effect.callback<{ readonly pid: number; readonly port: number }>((resume) => {
       const env = { ...process.env, [PortScanner.AGENT_THREAD_ENV]: threadId };
       const job =
         sharedWith === undefined
           ? 'set -m; "$0" -e "$1" &'
-          : `set -m; ( ${sharedWith === null ? "env -i" : `${PortScanner.AGENT_THREAD_ENV}="$2"`} "$0" -e "setTimeout(() => {}, 300000)" & exec "$0" -e "$1" ) &`;
+          : `set -m; ( ${orphaned ? "( " : ""}${sharedWith === null ? "env -i" : `${PortScanner.AGENT_THREAD_ENV}="$2"`} "$0" -e "setTimeout(() => {}, 300000)" &${orphaned ? " );" : ""} exec "$0" -e "$1" ) &`;
       const child = NodeChildProcess.spawn(
         "bash",
         ["-c", job, process.execPath, AGENT_SERVER_SCRIPT, sharedWith ?? ""],
@@ -1428,22 +1428,18 @@ effectIt.live.skipIf(HostProcess.Platform.defaultValue() === "win32")(
 );
 
 effectIt.live.skipIf(HostProcess.Platform.defaultValue() === "win32")(
-  "takes a process with no environment in a closed thread's group as hidden only on macOS",
+  "takes a group member with no environment as the thread's only as its process's child",
   () =>
     Effect.gen(function* () {
       const scanner = yield* PortScanner.PortDiscovery;
-      const shared = yield* backgroundServer("thread-closing", null);
+      const child = yield* backgroundServer("thread-closing", null);
+      const orphan = yield* backgroundServer("thread-closing", null, true);
 
       const stopped = yield* scanner.stopThreadServers("thread-closing");
 
-      // Linux reads every environment of the user's processes: an empty one is no thread's.
-      if (HostProcess.Platform.defaultValue() === "darwin") {
-        expect(stopped.map((server) => server.pid)).toEqual([shared.pid]);
-        expect(yield* isListening(shared.port)).toBe(false);
-      } else {
-        expect(stopped).toEqual([]);
-        expect(yield* isListening(shared.port)).toBe(true);
-      }
+      expect(stopped.map((server) => server.pid)).toEqual([child.pid]);
+      expect(yield* isListening(child.port)).toBe(false);
+      expect(yield* isListening(orphan.port)).toBe(true);
     }).pipe(
       Effect.scoped,
       Effect.provide(
