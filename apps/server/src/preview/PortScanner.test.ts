@@ -1322,15 +1322,18 @@ effectIt.live.skipIf(HostProcess.Platform.defaultValue() === "win32")(
  * A real HTML server started the way `nohup <server> &` leaves one: its shell exits at once, so
  * it runs in a group of its own with no parent but init, carrying only the thread's environment.
  */
-/** A server in a process group of its own; with `sharedWith`, another thread's process is in its group too. */
-const backgroundServer = (threadId: string, sharedWith?: string) =>
+/**
+ * A server in a process group of its own; with `sharedWith`, another process is in its group too: another
+ * thread's, or (null) one with no environment at all.
+ */
+const backgroundServer = (threadId: string, sharedWith?: string | null) =>
   Effect.acquireRelease(
     Effect.callback<{ readonly pid: number; readonly port: number }>((resume) => {
       const env = { ...process.env, [PortScanner.AGENT_THREAD_ENV]: threadId };
       const job =
         sharedWith === undefined
           ? 'set -m; "$0" -e "$1" &'
-          : `set -m; ( ${PortScanner.AGENT_THREAD_ENV}="$2" "$0" -e "setTimeout(() => {}, 300000)" & exec "$0" -e "$1" ) &`;
+          : `set -m; ( ${sharedWith === null ? "env -i" : `${PortScanner.AGENT_THREAD_ENV}="$2"`} "$0" -e "setTimeout(() => {}, 300000)" & exec "$0" -e "$1" ) &`;
       const child = NodeChildProcess.spawn(
         "bash",
         ["-c", job, process.execPath, AGENT_SERVER_SCRIPT, sharedWith ?? ""],
@@ -1413,6 +1416,34 @@ effectIt.live.skipIf(HostProcess.Platform.defaultValue() === "win32")(
       expect(yield* scanner.stopThreadServers("thread-closing")).toEqual([]);
       expect(isRunning(shared.pid)).toBe(true);
       expect(yield* isListening(shared.port)).toBe(true);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        layerScanner.pipe(
+          Layer.provide(ProcessRunner.layer),
+          Layer.provide(Layer.mergeAll(NodeServices.layer, FetchHttpClient.layer)),
+        ),
+      ),
+    ),
+);
+
+effectIt.live.skipIf(HostProcess.Platform.defaultValue() === "win32")(
+  "takes a process with no environment in a closed thread's group as hidden only on macOS",
+  () =>
+    Effect.gen(function* () {
+      const scanner = yield* PortScanner.PortDiscovery;
+      const shared = yield* backgroundServer("thread-closing", null);
+
+      const stopped = yield* scanner.stopThreadServers("thread-closing");
+
+      // Linux reads every environment of the user's processes: an empty one is no thread's.
+      if (HostProcess.Platform.defaultValue() === "darwin") {
+        expect(stopped.map((server) => server.pid)).toEqual([shared.pid]);
+        expect(yield* isListening(shared.port)).toBe(false);
+      } else {
+        expect(stopped).toEqual([]);
+        expect(yield* isListening(shared.port)).toBe(true);
+      }
     }).pipe(
       Effect.scoped,
       Effect.provide(

@@ -1251,7 +1251,7 @@ export const make = Effect.gen(function* PortDiscoveryMake() {
 
   /**
    * Whether the whole group is the thread's, by environment alone (never arguments): each member carries the
-   * thread or hides its environment (an Apple binary such as npm's `sh`), and one at least carries it.
+   * thread, or on macOS hides its environment (an Apple binary such as npm's `sh`), and one at least carries it.
    */
   const groupIsThreads = Effect.fn("PortDiscovery.groupIsThreads")(function* (
     table: ReadonlyMap<number, ProcessTableRow>,
@@ -1266,7 +1266,8 @@ export const make = Effect.gen(function* PortDiscoveryMake() {
       if (variables === undefined) return false;
       const thread = variables.get(AGENT_THREAD_ENV);
       if (thread === threadId) carried = true;
-      else if (thread !== undefined || variables.has("PATH")) return false;
+      else if (thread !== undefined || variables.has("PATH") || hostPlatform !== "darwin")
+        return false;
     }
     return carried;
   });
@@ -1367,12 +1368,9 @@ export const make = Effect.gen(function* PortDiscoveryMake() {
     "PortDiscovery.stopThreadServers",
   )(function* (threadId) {
     if (hostPlatform === "win32") return [];
-    // Read every listener's environment now, since the thread's agent may have settled, and again for a pid
-    // once read as no thread's, since a server of this thread may have reused it.
-    yield* Ref.update(
-      agentThreadsRef,
-      (threads) => new Map([...threads].filter(([, owner]) => owner !== null)),
-    );
+    // Every listener's environment is read again (after any scan in flight), since the thread's agent may have
+    // settled and a server of this thread may have reused a pid read before.
+    yield* scanSemaphore.withPermits(1)(Ref.set(agentThreadsRef, new Map()));
     agentScanPending = true;
     const owned = (yield* scanOnce()).filter(
       (server) =>
