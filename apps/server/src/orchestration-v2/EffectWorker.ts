@@ -625,7 +625,8 @@ export const layerExecutor: Layer.Layer<
               ),
             );
           // Archive and delete queue this one per-thread teardown, so it also releases the
-          // thread's device claims; the devices stay booted for other threads.
+          // thread's device claims; the devices stay booted for other threads. Servers go after the
+          // terminals, since a background server outlives the shell that started it.
           case "terminal.cleanup":
             return Effect.partition(
               [
@@ -634,6 +635,7 @@ export const layerExecutor: Layer.Layer<
               ],
               (cleanup) => cleanup,
             ).pipe(
+              Effect.tap(() => resourceCleanup.cleanupServers(effect.threadId)),
               Effect.flatMap(([, [failure]]) =>
                 failure === undefined ? Effect.void : Effect.fail(failure),
               ),
