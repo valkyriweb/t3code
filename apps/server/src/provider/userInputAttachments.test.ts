@@ -645,7 +645,7 @@ describe("question answer paths", () => {
               Layer.mergeAll(
                 Layer.mock(TerminalManager.TerminalManager)({}),
                 Layer.mock(PreviewManager.PreviewManager)({}),
-                Layer.mock(PortScanner.PortDiscovery)({}),
+                Layer.mock(PortScanner.PortDiscovery)({ trackAgent: () => () => undefined }),
                 Layer.mock(DeviceService.DeviceService)({}),
                 Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
               ),

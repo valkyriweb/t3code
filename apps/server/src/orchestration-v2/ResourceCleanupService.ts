@@ -91,8 +91,11 @@ export const layer = Layer.effect(
             ),
           );
       }),
-      cleanupServers: (threadId: string) =>
-        portDiscovery.stopThreadServers(threadId).pipe(Effect.asVoid),
+      cleanupServers: Effect.fn("ResourceCleanupService.cleanupServers")(function* (
+        threadId: string,
+      ) {
+        yield* portDiscovery.stopThreadServers(threadId);
+      }),
       cleanupDevices: Effect.fn("ResourceCleanupService.cleanupDevices")(function* (
         threadId: ThreadId,
       ) {

@@ -476,6 +476,7 @@ const layerResourceCleanupTest = ResourceCleanupService.layer.pipe(
           Effect.sync(() => void threadTeardowns.push(`terminals:${threadId}`)),
       }),
       Layer.mock(PortScanner.PortDiscovery)({
+        trackAgent: () => () => undefined,
         stopThreadServers: (threadId) =>
           Effect.sync(() => {
             threadTeardowns.push(`servers:${threadId}`);
