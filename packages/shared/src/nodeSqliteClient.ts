@@ -37,6 +37,8 @@ export interface SqliteClientConfig {
   readonly readerWorker?: boolean | undefined;
   /** Runs the writer and WAL checkpoints off the event loop. Ignored for in-memory databases. */
   readonly writerWorker?: boolean | undefined;
+  /** Idle delay (ms) before the checkpoint worker runs a catch-up PASSIVE checkpoint below the frame threshold. */
+  readonly checkpointIdleMs?: number | undefined;
 }
 
 // SqlClient masks transaction acquisition, so readOnly carries the caller's interruption policy.
@@ -669,9 +671,23 @@ const makeReader = Effect.fnUntraced(function* (filename: string, pool: { unavai
 // A checkpoint copies WAL pages into the database and syncs it. On the writer's thread every
 // write would wait for that sync, so a second connection checkpoints beside the writes.
 const CHECKPOINT_FRAMES = 1000;
-const CHECKPOINT_IDLE_MS = 100;
+// Wait for a genuine write pause before forcing an F_FULLFSYNC catch-up checkpoint below
+// CHECKPOINT_FRAMES so active bursts coalesce repeated writes to hot B-tree pages in the WAL.
+const CHECKPOINT_IDLE_MS = 10_000;
 // If checkpoints fall behind constant writes, the writer checkpoints itself, delaying writes only.
 const WRITER_BACKSTOP_FRAMES = 10_000;
+
+const resolveCheckpointIdleMs = (override: number | undefined): number => {
+  if (override !== undefined && Number.isFinite(override) && override >= 0) {
+    return Math.trunc(override);
+  }
+  const raw = process.env.T3_SQLITE_CHECKPOINT_IDLE_MS;
+  if (raw !== undefined && raw.trim() !== "") {
+    const parsed = Number(raw);
+    if (Number.isFinite(parsed) && parsed >= 0) return Math.trunc(parsed);
+  }
+  return CHECKPOINT_IDLE_MS;
+};
 
 const checkpointWorkerSource = `
 const { parentPort, workerData } = require("node:worker_threads");
@@ -724,7 +740,10 @@ const sqliteVersion = () => {
 };
 
 // Returns the writer's per-statement notification, or undefined when the writer checkpoints alone.
-const startCheckpointWorker = Effect.fnUntraced(function* (filename: string) {
+const startCheckpointWorker = Effect.fnUntraced(function* (
+  filename: string,
+  checkpointIdleMs: number | undefined,
+) {
   const warn = (reason: string) =>
     Effect.logWarning("SQLite checkpoint worker unavailable; the writer checkpoints its own WAL", {
       reason,
@@ -736,11 +755,12 @@ const startCheckpointWorker = Effect.fnUntraced(function* (filename: string) {
     yield* warn(`SQLite ${version} has no NOOP checkpoint`);
     return undefined;
   }
+  const idleMs = resolveCheckpointIdleMs(checkpointIdleMs);
   const started = Result.try(
     () =>
       new NodeWorkerThreads.Worker(checkpointWorkerSource, {
         eval: true,
-        workerData: { filename, frames: CHECKPOINT_FRAMES, idleMs: CHECKPOINT_IDLE_MS },
+        workerData: { filename, frames: CHECKPOINT_FRAMES, idleMs },
       }),
   );
   if (Result.isFailure(started)) {
@@ -941,7 +961,7 @@ const make = Effect.fn("makeWithDatabase")(function* (
   const opened = yield* writerConnection;
   // Started after the writer, so it stops first and the writer's close can checkpoint.
   if (writerWorker && options.readonly !== true) {
-    checkpointAfterWrite = yield* startCheckpointWorker(options.filename);
+    checkpointAfterWrite = yield* startCheckpointWorker(options.filename, options.checkpointIdleMs);
     if (checkpointAfterWrite !== undefined) {
       yield* opened.executeUnprepared(
         `PRAGMA wal_autocheckpoint = ${WRITER_BACKSTOP_FRAMES}`,
