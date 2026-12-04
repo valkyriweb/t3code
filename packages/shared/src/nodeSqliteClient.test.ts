@@ -28,7 +28,9 @@ const startedWorkers = vi.hoisted((): Array<NodeWorkerThreads.Worker> => []);
 const workerExits = vi.hoisted(() => new WeakMap<NodeWorkerThreads.Worker, Promise<void>>());
 const silentWorkers = vi.hoisted(() => ({ on: false, readyOnTerminate: false }));
 const failingWorkers = vi.hoisted(() => ({ message: undefined as string | undefined }));
-const checkpointWorkers = vi.hoisted((): Array<NodeWorkerThreads.Worker> => []);
+const checkpointWorkers = vi.hoisted(
+  (): Array<{ readonly worker: NodeWorkerThreads.Worker; readonly idleMs: number }> => [],
+);
 
 vi.mock("node:worker_threads", async (importOriginal) => {
   const actual = await importOriginal<typeof NodeWorkerThreads>();
@@ -43,7 +45,9 @@ vi.mock("node:worker_threads", async (importOriginal) => {
       );
       startedWorkers.push(this);
       workerExits.set(this, new Promise((resolve) => this.once("exit", () => resolve())));
-      if (args[1]?.workerData?.frames !== undefined) checkpointWorkers.push(this);
+      if (args[1]?.workerData?.frames !== undefined) {
+        checkpointWorkers.push({ worker: this, idleMs: Number(args[1].workerData.idleMs) });
+      }
     }
     override terminate() {
       // A "ready" already queued when termination starts reaches the parent before "exit".
@@ -206,7 +210,7 @@ it.effect.each([false, true])("batches worker results without losing rows (reade
         reader ? effect.pipe(SqliteClient.readOnly) : effect;
       yield* route(sql`SELECT 1`);
       const worker = startedWorkers
-        .filter((candidate) => !checkpointWorkers.includes(candidate))
+        .filter((candidate) => !checkpointWorkers.some((entry) => entry.worker === candidate))
         .at(-1)!;
       const batches: Array<ReadonlyArray<unknown>> = [];
       const record = (reply: { rows?: ReadonlyArray<unknown> }) => {
@@ -252,7 +256,9 @@ it.effect("coalesces savepoints with queries and preserves nested rollback", () 
     const { filename } = yield* makeTempDatabase;
     yield* Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
-      const worker = startedWorkers.filter((entry) => !checkpointWorkers.includes(entry)).at(-1)!;
+      const worker = startedWorkers
+        .filter((candidate) => !checkpointWorkers.some((entry) => entry.worker === candidate))
+        .at(-1)!;
       using messages = vi.spyOn(worker, "postMessage");
       yield* sql.withTransaction(
         Effect.forEach(Array.from({ length: 53 }), () => sql.withTransaction(Effect.void)),
@@ -1021,7 +1027,7 @@ it.effect("keeps writes moving while an outside reader pins the WAL, then trims 
       for (let write = 0; write < 24; write++) yield* sql`INSERT INTO blobs VALUES (${payload})`;
       assert.isAbove(yield* walSize, limit);
       outside.exec("COMMIT");
-      const checkpointer = checkpointWorkers.at(-1)!;
+      const checkpointer = checkpointWorkers.at(-1)!.worker;
       const caughtUp = Effect.callback<void>((resume) => {
         const onMessage = (message: { type?: unknown; log?: unknown; checkpointed?: unknown }) => {
           if (
@@ -1047,4 +1053,85 @@ it.effect("keeps writes moving while an outside reader pins the WAL, then trims 
       assert.deepEqual(yield* sql`SELECT COUNT(*) FROM blobs`.values, [[23]]);
     }).pipe(Effect.provide(SqliteClient.layer({ filename, writerWorker: true })));
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "coalesces small WAL bursts under the default 10s idle delay and catches up after checkpointIdleMs",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const directory = yield* fs.makeTempDirectoryScoped({ prefix: "t3-sqlite-idle-coalesce-" });
+      const filename = path.join(directory, "state.sqlite");
+
+      // Default idle delay should be 10_000 ms and leave small writes uncheckpointed immediately.
+      yield* Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`PRAGMA journal_mode = WAL`;
+        yield* sql`CREATE TABLE items(id INTEGER PRIMARY KEY, body TEXT)`;
+        const entry = checkpointWorkers.at(-1)!;
+        assert.equal(entry.idleMs, 10_000);
+        const firstChecked = Effect.callback<{ log: number; checkpointed: number }>((resume) => {
+          const onMessage = (message: {
+            type?: unknown;
+            log?: unknown;
+            checkpointed?: unknown;
+          }) => {
+            if (
+              message?.type === "checked" &&
+              typeof message.log === "number" &&
+              typeof message.checkpointed === "number" &&
+              message.log > 0
+            ) {
+              resume(Effect.succeed({ log: message.log, checkpointed: message.checkpointed }));
+            }
+          };
+          entry.worker.on("message", onMessage);
+          entry.worker.ref();
+          return Effect.sync(() => {
+            entry.worker.off("message", onMessage);
+            entry.worker.unref();
+          });
+        });
+        const [checked] = yield* Effect.all(
+          [firstChecked, sql`INSERT INTO items VALUES (1, 'small write')`],
+          { concurrency: 2 },
+        );
+        assert.isAbove(checked.log, checked.checkpointed);
+      }).pipe(Effect.provide(SqliteClient.layer({ filename, writerWorker: true })));
+
+      // Explicit checkpointIdleMs override catches up once writes pause.
+      yield* Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const entry = checkpointWorkers.at(-1)!;
+        assert.equal(entry.idleMs, 5);
+        const caughtUp = Effect.callback<void>((resume) => {
+          const onMessage = (message: {
+            type?: unknown;
+            log?: unknown;
+            checkpointed?: unknown;
+          }) => {
+            if (
+              message?.type === "checked" &&
+              typeof message.log === "number" &&
+              message.log > 0 &&
+              message.log === message.checkpointed
+            ) {
+              resume(Effect.void);
+            }
+          };
+          entry.worker.on("message", onMessage);
+          entry.worker.ref();
+          return Effect.sync(() => {
+            entry.worker.off("message", onMessage);
+            entry.worker.unref();
+          });
+        });
+        yield* Effect.all([caughtUp, sql`INSERT INTO items VALUES (2, 'idle catch-up')`], {
+          concurrency: 2,
+        });
+      }).pipe(
+        Effect.provide(SqliteClient.layer({ filename, writerWorker: true, checkpointIdleMs: 5 })),
+      );
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
