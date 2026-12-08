@@ -8,9 +8,29 @@ import * as FileSystem from "effect/FileSystem";
 import * as NodeChildProcess from "node:child_process";
 import { assert, vi } from "vite-plus/test";
 
-import { fixPath, refreshWindowsPath } from "./os-jank.ts";
+import { fixPath, refreshWindowsPath, resolveBaseDir } from "./os-jank.ts";
 
 vi.mock("node:child_process", { spy: true });
+
+effectIt.effect.each([
+  { electronVersion: "44.10.1", raw: undefined, expected: "/home/luke/.pi-desk" },
+  { electronVersion: "44.10.1", raw: "/sandbox", expected: "/sandbox" },
+  { electronVersion: undefined, raw: undefined, expected: "/home/luke/.t3" },
+])(
+  "discovers the fork desktop home without changing the standalone CLI default: $expected",
+  ({ electronVersion, raw, expected }) =>
+    Effect.gen(function* () {
+      const home = yield* resolveBaseDir(raw, {
+        platform: "darwin",
+        execPath: "/Applications/Renamed.app/Contents/MacOS/T3 Code (Fork)",
+        electronVersion,
+      });
+      assert.equal(home, expected);
+    }).pipe(
+      Effect.provideService(HostProcess.HomeDirectory, "/home/luke"),
+      Effect.provide(NodeServices.layer),
+    ),
+);
 
 effectIt.effect("hydrates PATH when the desktop handoff is absent", () =>
   Effect.acquireUseRelease(

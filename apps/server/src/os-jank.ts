@@ -1,3 +1,4 @@
+import { FORK_DESKTOP_PROFILE, isForkDesktopExecutable } from "@t3tools/shared/forkDesktop";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import {
   buildEnvironmentCaptureCommand,
@@ -299,10 +300,20 @@ export const expandHomePath = Effect.fn(function* (input: string) {
   return input;
 });
 
-export const resolveBaseDir = Effect.fn(function* (raw: string | undefined) {
+export const resolveBaseDir = Effect.fn(function* (
+  raw: string | undefined,
+  runtime = {
+    platform: process.platform,
+    execPath: process.execPath,
+    electronVersion: process.versions.electron,
+  },
+) {
   const { join, resolve } = yield* Path.Path;
   if (!raw || raw.trim().length === 0) {
-    return join(yield* HostProcess.HomeDirectory, ".t3");
+    return join(
+      yield* HostProcess.HomeDirectory,
+      isForkDesktopExecutable(runtime) ? `.${FORK_DESKTOP_PROFILE}` : ".t3",
+    );
   }
   return resolve(yield* expandHomePath(raw.trim()));
 });

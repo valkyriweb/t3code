@@ -1,3 +1,4 @@
+import { FORK_DESKTOP_PROFILE } from "@t3tools/shared/forkDesktop";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
@@ -36,9 +37,11 @@ export const resolveUserDataPath = Effect.fn("desktop.userData.resolveUserDataPa
     readonly appDataDirectory: string;
     readonly isDevelopment: boolean;
     readonly platform: NodeJS.Platform;
+    readonly forkProfile?: boolean;
   }) {
-    const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
+    if (input.forkProfile) return path.join(input.appDataDirectory, FORK_DESKTOP_PROFILE);
+    const fs = yield* FileSystem.FileSystem;
     const names = input.isDevelopment
       ? { current: "t3code-dev", legacy: "T3 Code (Dev)" }
       : { current: "t3code-v2", legacy: "T3 Code (Alpha)" };

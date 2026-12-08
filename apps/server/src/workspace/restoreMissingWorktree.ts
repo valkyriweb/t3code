@@ -275,9 +275,7 @@ export const makeRestoreMissingWorktree = Effect.gen(function* () {
   const mapRecreateError =
     (worktreePath: string, branch: string) =>
     (
-      cause:
-        | Effect.Error<ReturnType<typeof recreateMissingWorktree>>
-        | PlatformError.PlatformError,
+      cause: Effect.Error<ReturnType<typeof recreateMissingWorktree>> | PlatformError.PlatformError,
     ) =>
       cause._tag === "WorktreeRecreateNoBaseError"
         ? cause
