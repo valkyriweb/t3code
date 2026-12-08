@@ -1,3 +1,4 @@
+import { FORK_DESKTOP_PROFILE } from "@t3tools/shared/forkDesktop";
 import * as Option from "effect/Option";
 
 export type JoinPath = (first: string, ...segments: string[]) => string;
@@ -14,9 +15,10 @@ export function resolveDesktopBaseDir(input: {
   readonly homeDirectory: string;
   readonly joinPath: JoinPath;
   readonly t3Home: Option.Option<string>;
+  readonly forkProfile?: boolean;
 }): string {
   return Option.getOrElse(normalizeConfiguredBaseDir(input.t3Home), () =>
-    input.joinPath(input.homeDirectory, ".t3"),
+    input.joinPath(input.homeDirectory, input.forkProfile ? `.${FORK_DESKTOP_PROFILE}` : ".t3"),
   );
 }
 

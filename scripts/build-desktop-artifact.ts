@@ -15,6 +15,7 @@ import {
   type DirectoryRecord,
 } from "@electron/asar";
 
+import { FORK_DESKTOP_BUNDLE_ID, FORK_DESKTOP_PRODUCT_NAME } from "@t3tools/shared/forkDesktop";
 import { fromYaml } from "@t3tools/shared/schemaYaml";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { clerkFrontendApiHostnameFromPublishableKey } from "@t3tools/shared/relayAuth";
@@ -954,6 +955,7 @@ interface ResolvedBuildOptions {
   readonly version: string | undefined;
   readonly outputDir: string;
   readonly skipBuild: boolean;
+  readonly fork: boolean;
   readonly keepStage: boolean;
   readonly signed: boolean;
   readonly verbose: boolean;
@@ -1120,6 +1122,12 @@ export const LINUX_CAPTURE_EXTRA_RESOURCES = [
 ] as const;
 export const LINUX_BROWSER_SECRET_EXTRA_RESOURCES = [
   { from: "apps/desktop/prod-resources/browser-secret", to: "browser-secret" },
+] as const;
+export const LINUX_REQUIRED_RESOURCE_EXECUTABLES = [
+  `resource-monitor/${resourceMonitorExecutableName("linux")}`,
+  "kde-capture/t3-kde-snap-shot",
+  "hyprland-capture/t3-hyprland-snap-shot",
+  "browser-secret/t3-browser-secret",
 ] as const;
 export const MAC_APPLE_SPEECH_EXTRA_RESOURCES = [
   { from: "apps/desktop/prod-resources/apple-speech", to: "apple-speech" },
@@ -1429,10 +1437,9 @@ export function resolveFffNativeDependencies(
     );
   }
 
+  // Linux builds link glibc, so a musl host cannot start them and never loads fff's musl binary.
   return Object.fromEntries(
-    architectures.flatMap((architecture) =>
-      ["gnu", "musl"].map((libc) => [`@ff-labs/fff-bin-linux-${architecture}-${libc}`, version]),
-    ),
+    architectures.map((architecture) => [`@ff-labs/fff-bin-linux-${architecture}-gnu`, version]),
   );
 }
 
@@ -1654,6 +1661,7 @@ const BuildEnvConfig = Config.all({
   arch: Config.schema(BuildArch, "T3CODE_DESKTOP_ARCH").pipe(Config.option),
   version: Config.String("T3CODE_DESKTOP_VERSION").pipe(Config.option),
   outputDir: Config.String("T3CODE_DESKTOP_OUTPUT_DIR").pipe(Config.option),
+  fork: Config.Boolean("T3CODE_DESKTOP_FORK").pipe(Config.withDefault(false)),
   skipBuild: Config.Boolean("T3CODE_DESKTOP_SKIP_BUILD").pipe(Config.withDefault(false)),
   keepStage: Config.Boolean("T3CODE_DESKTOP_KEEP_STAGE").pipe(Config.withDefault(false)),
   signed: Config.Boolean("T3CODE_DESKTOP_SIGNED").pipe(Config.withDefault(false)),
@@ -1761,6 +1769,7 @@ export const resolveBuildOptions = Effect.fn("resolveBuildOptions")(function* (
     version,
     outputDir,
     skipBuild,
+    fork: platform === "mac" && env.fork,
     keepStage,
     signed,
     verbose,
@@ -2113,6 +2122,10 @@ const NativeMarkerManifest = Schema.Struct({
   dependencies: Schema.optional(Schema.Record(Schema.String, Schema.String)),
   optionalDependencies: Schema.optional(Schema.Record(Schema.String, Schema.String)),
 });
+const decodeServerSourceMap = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(Schema.Struct({ sources: Schema.Array(Schema.String) })),
+);
+
 const decodeNativeMarkerManifest = Schema.decodeUnknownOption(
   Schema.fromJsonString(NativeMarkerManifest),
 );
@@ -2818,11 +2831,12 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
     | undefined,
   wslRuntimeBundled = false,
   arch?: typeof BuildArch.Type,
+  fork = false,
 ) {
   const buildConfig: Record<string, unknown> = {
     afterPack: (yield* Path.Path).join(yield* RepoRoot, "scripts/prepare-server-compile-cache.cjs"),
-    appId: DESKTOP_APP_ID,
-    productName: resolveDesktopProductName(version),
+    appId: fork ? FORK_DESKTOP_BUNDLE_ID : DESKTOP_APP_ID,
+    productName: fork ? FORK_DESKTOP_PRODUCT_NAME : resolveDesktopProductName(version),
     artifactName: "T3-Code-${version}-${arch}.${ext}",
     electronLanguages: [...DESKTOP_ELECTRON_LANGUAGES],
     // runAsNode stays on: the app starts its server, helpers and the `t3` shim by running this
@@ -2846,7 +2860,15 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
     // Disable smart unpack so native packages' JS/metadata stay archived and avoid slowing NSIS with loose files.
     ...(platform === "win"
       ? { asar: { smartUnpack: false }, asarUnpack: [WINDOWS_NATIVE_ASAR_UNPACK_GLOB] }
-      : { asarUnpack: ["**/node_modules/@transcribe-cpp/**/*.{dylib,so,so.*}"] }),
+      : {
+          asarUnpack: [
+            "**/node_modules/@transcribe-cpp/**/*.{dylib,so,so.*}",
+            // Independent ZIP entries let the Mac updater reuse these assets across ASAR changes.
+            ...(platform === "mac"
+              ? ["apps/server/dist/client/assets/*.{otf,ttf,woff,woff2,glb}"]
+              : []),
+          ],
+        }),
     extraResources: [
       ...DESKTOP_EXTRA_RESOURCES,
       ...(platform === "linux" ? LINUX_CAPTURE_EXTRA_RESOURCES : []),
@@ -2859,7 +2881,7 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
   const updateChannel = resolveDesktopUpdateChannel(version);
   // Missing publish config infers a GitHub feed from tokens; staging has no repository, so manifest generation would crash.
   buildConfig.publish = null;
-  if (!isDesktopPreviewVersion(version)) {
+  if (!fork && !isDesktopPreviewVersion(version)) {
     const publishConfig = yield* resolveGitHubPublishConfig(updateChannel);
     if (publishConfig) {
       buildConfig.publish = [publishConfig];
@@ -3643,22 +3665,132 @@ export class LinuxPackagedAppMissingError extends Schema.TaggedError<LinuxPackag
   }
 }
 
+export class LinuxPackagedPayloadValidationError extends Schema.TaggedError<LinuxPackagedPayloadValidationError>()(
+  "LinuxPackagedPayloadValidationError",
+  {
+    packagedAppDir: Schema.String,
+    targetArch: Schema.String,
+    missingFiles: Schema.Array(Schema.String),
+    wrongArchitectureFiles: Schema.Array(Schema.String),
+    cause: Schema.optionalKey(Schema.Defect()),
+  },
+) {
+  override get message(): string {
+    const problems = [
+      ...this.missingFiles.map((file) => `missing ${file}`),
+      ...this.wrongArchitectureFiles.map((file) => `not built for ${this.targetArch}: ${file}`),
+    ];
+    return problems.length === 0
+      ? `Linux packaged payload at ${this.packagedAppDir} could not be validated.`
+      : `Linux packaged payload at ${this.packagedAppDir} is invalid:\n  ${problems.join("\n  ")}`;
+  }
+}
+
+const LINUX_ELF_MACHINES = { x64: 0x3e, arm64: 0xb7 } as const;
+
+/** Returns ELF e_machine, or undefined when the file is not ELF. */
+const readElfMachine = Effect.fn("desktopArtifact.readElfMachine")(function* (filePath: string) {
+  const fs = yield* FileSystem.FileSystem;
+  const header = yield* Effect.scoped(
+    fs.open(filePath).pipe(Effect.flatMap((file) => file.readAlloc(20))),
+  );
+  if (Option.isNone(header)) return undefined;
+  const bytes = header.value;
+  if (
+    bytes.length < 20 ||
+    bytes[0] !== 0x7f ||
+    bytes[1] !== 0x45 ||
+    bytes[2] !== 0x4c ||
+    bytes[3] !== 0x46
+  ) {
+    return undefined;
+  }
+  // EI_DATA 2 is big-endian.
+  return bytes[5] === 2 ? (bytes[18]! << 8) | bytes[19]! : bytes[18]! | (bytes[19]! << 8);
+});
+
 export const validateLinuxPackagedPayload = Effect.fn(
   "desktopArtifact.validateLinuxPackagedPayload",
 )(function* (input: { readonly stageDistDir: string; readonly verbose?: boolean }) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const asarPaths = (yield* fs.readDirectory(input.stageDistDir))
-    .filter((entry) => entry.startsWith("linux") && entry.endsWith("-unpacked"))
-    .map((entry) => path.join(input.stageDistDir, entry, "resources/app.asar"));
-  if (asarPaths.length === 0) {
+  const hostArch = yield* HostProcess.Architecture;
+  const appDirs = (yield* fs.readDirectory(input.stageDistDir)).filter(
+    (entry) => entry.startsWith("linux") && entry.endsWith("-unpacked"),
+  );
+  if (appDirs.length === 0) {
     return yield* new LinuxPackagedAppMissingError({ stageDistDir: input.stageDistDir });
   }
-  for (const asarPath of asarPaths) {
-    yield* verifyPackagedBundleIsSelfContained({ asarPath, verbose: input.verbose ?? false });
+  for (const appDir of appDirs) {
+    const packagedAppDir = path.join(input.stageDistDir, appDir);
+    // electron-builder names the x64 output linux-unpacked and others linux-<arch>-unpacked.
+    const targetArch =
+      appDir === "linux-unpacked" ? "x64" : appDir.slice("linux-".length, -"-unpacked".length);
+    const expectedMachine =
+      targetArch === "x64" || targetArch === "arm64" ? LINUX_ELF_MACHINES[targetArch] : undefined;
+    const resourcesDir = path.join(packagedAppDir, "resources");
+    const asarPath = path.join(resourcesDir, "app.asar");
+    const invalid = (fields: {
+      readonly missingFiles?: readonly string[];
+      readonly wrongArchitectureFiles?: readonly string[];
+      readonly cause?: unknown;
+    }) =>
+      new LinuxPackagedPayloadValidationError({
+        packagedAppDir,
+        targetArch,
+        missingFiles: fields.missingFiles ?? [],
+        wrongArchitectureFiles: fields.wrongArchitectureFiles ?? [],
+        ...(fields.cause === undefined ? {} : { cause: fields.cause }),
+      });
+    if (expectedMachine === undefined) {
+      return yield* invalid({ cause: new Error(`Unsupported Linux architecture ${targetArch}`) });
+    }
+
+    const unpackedFiles = yield* Effect.try({
+      try: () => collectUnpackedAsarFiles(getRawHeader(asarPath).header),
+      catch: (cause) => invalid({ cause }),
+    });
+    const missingFiles: string[] = [];
+    const wrongArchitectureFiles: string[] = [];
+    const checkFile = Effect.fn(function* (relativePath: string, mustBeElf: boolean) {
+      const filePath = path.join(resourcesDir, ...relativePath.split("/"));
+      const stat = yield* fs.stat(filePath).pipe(Effect.orElseSucceed(() => null));
+      if (stat?.type !== "File") {
+        missingFiles.push(relativePath);
+        return;
+      }
+      const machine = yield* readElfMachine(filePath).pipe(
+        Effect.mapError((cause) => invalid({ cause })),
+      );
+      if (machine === undefined ? !mustBeElf : machine === expectedMachine) return;
+      // node-gyp-build picks prebuilds/<platform>-<arch>/ at runtime, so packages ship every arch's.
+      const machineArch = Object.entries(LINUX_ELF_MACHINES).find(([, m]) => m === machine)?.[0];
+      if (machineArch !== undefined && relativePath.includes(`/prebuilds/linux-${machineArch}/`)) {
+        return;
+      }
+      wrongArchitectureFiles.push(relativePath);
+    });
+    for (const unpackedFile of unpackedFiles) {
+      yield* checkFile(`app.asar.unpacked/${unpackedFile}`, false);
+    }
+    for (const helper of LINUX_REQUIRED_RESOURCE_EXECUTABLES) {
+      yield* checkFile(helper, true);
+    }
+    if (missingFiles.length > 0 || wrongArchitectureFiles.length > 0) {
+      return yield* invalid({ missingFiles, wrongArchitectureFiles });
+    }
+
+    // The probe runs the server on the host Node, which cannot load another arch's natives.
+    if (targetArch === hostArch) {
+      yield* verifyPackagedBundleIsSelfContained({ asarPath, verbose: input.verbose ?? false });
+    } else {
+      yield* Effect.log(
+        `[desktop-artifact] Skipped the bundle self-check for ${targetArch} on a ${hostArch} host.`,
+      );
+    }
   }
   yield* Effect.log(
-    `[desktop-artifact] Validated Linux payload (${String(asarPaths.length)} app bundle(s)).`,
+    `[desktop-artifact] Validated Linux payload (${String(appDirs.length)} app bundle(s)).`,
   );
 });
 
@@ -3777,16 +3909,19 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
 
   // Inlined native loaders resolve relative to the bundle and can silently fall back to slower JS; reject them.
   {
-    const chunkNames = (yield* fs.readDirectory(distDirs.serverDist)).filter((entry) =>
-      entry.endsWith(".mjs"),
+    // The bundle is minified, so its module paths survive only in the source maps.
+    const sourceMapNames = (yield* fs.readDirectory(distDirs.serverDist)).filter((entry) =>
+      entry.endsWith(".mjs.map"),
     );
-    let totalRegions = 0;
+    let totalModules = 0;
     const inlined = new Set<string>();
     const inlinedPackages = new Set<string>();
-    for (const chunkName of chunkNames) {
-      const source = yield* fs.readFileString(path.join(distDirs.serverDist, chunkName));
-      const scan = findInlinedExternalPackages(source);
-      totalRegions += scan.regionCount;
+    for (const sourceMapName of sourceMapNames) {
+      const sourceMap = yield* decodeServerSourceMap(
+        yield* fs.readFileString(path.join(distDirs.serverDist, sourceMapName)),
+      );
+      const scan = findInlinedExternalPackages(sourceMap.sources);
+      totalModules += scan.moduleCount;
       for (const name of scan.inlined) inlined.add(name);
       for (const name of scan.inlinedPackages) inlinedPackages.add(name);
     }
@@ -3795,10 +3930,10 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
         packages: [...inlined].sort(),
       });
     }
-    // Zero regions means the marker scan failed, not that the bundle is clean.
-    if (totalRegions === 0) {
+    // Zero modules means the scan failed (no source maps), not that the bundle is clean.
+    if (totalModules === 0) {
       return yield* new InlinedExternalPackageError({
-        packages: ["<no module regions found; the bundle scan needs updating>"],
+        packages: ["<no source-mapped modules found; the bundle scan needs updating>"],
       });
     }
     const nativeInlined: string[] = [];
@@ -3908,7 +4043,7 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
   yield* fs.copy(stageResourcesDir, stageProdResourcesDir);
 
   const configuredMacPasskeySigning =
-    options.platform === "mac" && options.signed
+    options.platform === "mac" && options.signed && !options.fork
       ? yield* Effect.try({
           try: () => resolveMacPasskeySigningConfiguration(loadRepoEnv({ repoRoot })),
           catch: MacPasskeySigningConfigurationResolutionError.fromCause,
@@ -3994,6 +4129,7 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
         : undefined,
       bundlesWslRuntime({ platform: options.platform, runtimeArchivePath: options.wslRuntime }),
       options.arch,
+      options.fork,
     ),
     dependencies: stageDependencies,
     devDependencies: {
@@ -4165,12 +4301,7 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
       verbose: options.verbose,
     });
   }
-  // The probe runs on the host Node, so a cross-arch build skips it.
-  if (
-    options.platform === "linux" &&
-    hostPlatform === "linux" &&
-    options.arch === (yield* HostProcess.Architecture)
-  ) {
+  if (options.platform === "linux") {
     yield* validateLinuxPackagedPayload({ stageDistDir, verbose: options.verbose });
   }
   // x64 builds on arm64 runners; the arm64 check covers the shared JS bundle.
