@@ -303,7 +303,6 @@ export const expandHomePath = Effect.fn(function* (input: string) {
 export const resolveBaseDir = Effect.fn(function* (
   raw: string | undefined,
   runtime = {
-    platform: process.platform,
     execPath: process.execPath,
     electronVersion: process.versions.electron,
   },
@@ -312,7 +311,9 @@ export const resolveBaseDir = Effect.fn(function* (
   if (!raw || raw.trim().length === 0) {
     return join(
       yield* HostProcess.HomeDirectory,
-      isForkDesktopExecutable(runtime) ? `.${FORK_DESKTOP_PROFILE}` : ".t3",
+      isForkDesktopExecutable({ ...runtime, platform: yield* HostProcess.Platform })
+        ? `.${FORK_DESKTOP_PROFILE}`
+        : ".t3",
     );
   }
   return resolve(yield* expandHomePath(raw.trim()));

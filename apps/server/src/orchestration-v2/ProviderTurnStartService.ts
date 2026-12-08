@@ -1053,12 +1053,20 @@ export const layer: Layer.Layer<
         const stillMissing =
           worktreePath !== null &&
           !(yield* fileSystem.exists(worktreePath).pipe(Effect.orElseSucceed(() => true)));
+        const branchInUse =
+          recreateResult.failure._tag === "WorktreeRecreateError" &&
+          recreateResult.failure.branchInUse === true;
         yield* settleStartFailure({
           signal: "worktree-recreate-failure",
           title: "Couldn't recreate thread workspace",
           error: recreateResult.failure,
           ...(stillMissing
-            ? { code: WORKSPACE_MISSING_ERROR_CODE, message: missingWorkspaceMessage(worktreePath) }
+            ? {
+                code: WORKSPACE_MISSING_ERROR_CODE,
+                message: branchInUse
+                  ? recreateResult.failure.message
+                  : missingWorkspaceMessage(worktreePath),
+              }
             : { message: recreateResult.failure.message }),
         });
         return;

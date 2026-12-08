@@ -21,13 +21,14 @@ effectIt.effect.each([
   ({ electronVersion, raw, expected }) =>
     Effect.gen(function* () {
       const home = yield* resolveBaseDir(raw, {
-        platform: "darwin",
         execPath: "/Applications/Renamed.app/Contents/MacOS/T3 Code (Fork)",
         electronVersion,
       });
       assert.equal(home, expected);
     }).pipe(
       Effect.provideService(HostProcess.HomeDirectory, "/home/luke"),
+      Effect.provideService(HostProcess.Platform, "darwin"),
+
       Effect.provide(NodeServices.layer),
     ),
 );
