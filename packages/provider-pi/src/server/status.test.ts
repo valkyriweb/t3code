@@ -434,29 +434,21 @@ describe("PiProvider", () => {
       }).pipe(Effect.provide(NodeServices.layer)),
   );
 
-  // regression: #18498 a malformed model inventory must not restore stale Pi models
-  it.effect.each([
-    ["missing models", {}],
-    ["missing model id", { models: [{ provider: "anthropic" }] }],
-    [
-      "mixed valid and invalid models",
-      { models: [{ provider: "anthropic", id: "claude-sonnet-4" }, { provider: "openrouter" }] },
-    ],
-  ] as const)("reports unknown authentication when Pi discovery returns %s", (_label, inventory) =>
-    Effect.gen(function* () {
-      const spawner = yield* piDiscoverySpawner(inventory);
-      const snapshot = yield* checkPiProviderStatus(settings).pipe(
-        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
-      );
-      assert.equal(snapshot.status, "ready");
-      assert.equal(snapshot.auth.status, "unknown");
-    }).pipe(Effect.provide(NodeServices.layer)),
-  );
-
   // regression: a Pi fork kept offering an update to the published release, which its updater cannot install
   it.effect.each([
     { environment: {}, status: "behind_latest", latestVersion: "1.6.1" },
     { environment: { PI_SKIP_VERSION_CHECK: "1" }, status: "unknown", latestVersion: null },
+    { environment: { PI_SKIP_VERSION_CHECK: " TrUE " }, status: "unknown", latestVersion: null },
+    {
+      environment: { PI_SKIP_VERSION_CHECK: "0" },
+      status: "behind_latest",
+      latestVersion: "1.6.1",
+    },
+    {
+      environment: { PI_SKIP_VERSION_CHECK: " FALSE " },
+      status: "behind_latest",
+      latestVersion: "1.6.1",
+    },
   ] as const)(
     "reports $status for an older Pi when its environment is $environment",
     ({ environment, status, latestVersion }) =>

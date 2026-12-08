@@ -1773,11 +1773,15 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
         preserveAsync = false,
       ) {
         customAnswerFollowUps.clear();
+        const cancelled: PendingPiPrompt[] = [];
         for (const [id, prompt] of pendingPrompts) {
           if (preserveAsync && prompt.asyncQuestion !== undefined) continue;
           pendingPrompts.delete(id);
-          yield* cancelPrompt(prompt, resolvedAt);
+          cancelled.push(prompt);
         }
+        yield* Effect.forEach(cancelled, (prompt) => cancelPrompt(prompt, resolvedAt), {
+          discard: true,
+        });
       });
 
       const emitSystemNotice = Effect.fnUntraced(function* (

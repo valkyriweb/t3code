@@ -733,7 +733,9 @@ it.effect("keeps writes moving while an outside reader pins the WAL, then trims 
       yield* sql`DELETE FROM blobs WHERE rowid = 2`;
       assert.isAtMost(yield* walSize, limit);
       assert.deepEqual(yield* sql`SELECT COUNT(*) FROM blobs`.values, [[23]]);
-    }).pipe(Effect.provide(SqliteClient.layer({ filename, writerWorker: true })));
+    }).pipe(
+      Effect.provide(SqliteClient.layer({ filename, writerWorker: true, checkpointIdleMs: 5 })),
+    );
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
@@ -741,6 +743,10 @@ it.effect(
   "coalesces small WAL bursts under the default 10s idle delay and catches up after checkpointIdleMs",
   () =>
     Effect.gen(function* () {
+      yield* Effect.acquireRelease(
+        Effect.sync(() => vi.stubEnv("T3_SQLITE_CHECKPOINT_IDLE_MS", undefined)),
+        () => Effect.sync(() => vi.unstubAllEnvs()),
+      );
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
       const directory = yield* fs.makeTempDirectoryScoped({ prefix: "t3-sqlite-idle-coalesce-" });
@@ -814,6 +820,32 @@ it.effect(
         });
       }).pipe(
         Effect.provide(SqliteClient.layer({ filename, writerWorker: true, checkpointIdleMs: 5 })),
+      );
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect.each([undefined, 3_000_000_000])(
+  "caps checkpoint timers at Node's maximum (explicit override: %s)",
+  (checkpointIdleMs) =>
+    Effect.gen(function* () {
+      yield* Effect.acquireRelease(
+        Effect.sync(() => vi.stubEnv("T3_SQLITE_CHECKPOINT_IDLE_MS", "4000000000")),
+        () => Effect.sync(() => vi.unstubAllEnvs()),
+      );
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const directory = yield* fs.makeTempDirectoryScoped();
+      yield* SqlClient.SqlClient.pipe(
+        Effect.andThen(
+          Effect.sync(() => assert.equal(checkpointWorkers.at(-1)?.idleMs, 2_147_483_647)),
+        ),
+        Effect.provide(
+          SqliteClient.layer({
+            filename: path.join(directory, "state.sqlite"),
+            writerWorker: true,
+            ...(checkpointIdleMs === undefined ? {} : { checkpointIdleMs }),
+          }),
+        ),
       );
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );

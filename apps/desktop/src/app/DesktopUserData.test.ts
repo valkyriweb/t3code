@@ -41,6 +41,27 @@ it.effect.each(["t3code", "T3 Code (Alpha)"])(
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
+it.effect("keeps the fork and upstream Electron user data separate", () =>
+  Effect.gen(function* () {
+    const path = yield* Path.Path;
+    const directory = path.resolve("app-data");
+    for (const [forkProfile, profile] of [
+      [true, "pi-desk"],
+      [false, "t3code-v2"],
+    ] as const) {
+      assert.equal(
+        yield* resolveUserDataPath({
+          appDataDirectory: directory,
+          isDevelopment: false,
+          platform: "darwin",
+          forkProfile,
+        }),
+        path.join(directory, profile),
+      );
+    }
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
 const gpuCacheDirectories = [
   "GPUCache",
   "GrShaderCache",

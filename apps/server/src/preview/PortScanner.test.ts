@@ -8,11 +8,14 @@ import { ThreadId, type DiscoveredLocalServer } from "@t3tools/contracts";
 import * as ProcessGroup from "@t3tools/provider-core/server/processGroup";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as PlatformError from "effect/PlatformError";
+import * as Scheduler from "effect/Scheduler";
 import * as TestClock from "effect/testing/TestClock";
 import { expect, vi } from "vite-plus/test";
 import { FetchHttpClient } from "effect/http";
@@ -586,7 +589,8 @@ effectIt.effect.each(["linux", "darwin"] as const)(
     const agentPort = 43_124;
     const otherPort = 43_125;
     // The agent CLI has the thread in its environment too; its own port is not a server.
-    const agentListener = `p4242\ncnode\nn127.0.0.1:${agentPort}\np4300\ncagy\nn127.0.0.1:43126\n`;
+    const agentListener =
+      `p4242\ncnode\nn127.0.0.1:${agentPort}\n` + `p4300\ncagy\nn127.0.0.1:43126\n`;
     const otherListener = `p5000\ncpostgres\nn127.0.0.1:${otherPort}\n`;
     let lsofStdout = otherListener;
     let lsofFails = false;
@@ -959,6 +963,127 @@ effectIt.effect.each(["linux-proc", "linux-lsof", "darwin"] as const)(
   },
 );
 
+effectIt.effect("a scan queued during thread cleanup still sees other threads' servers", () =>
+  Effect.gen(function* () {
+    const entered = yield* Deferred.make<void>();
+    const release = yield* Deferred.make<void>();
+    let blockNext = false;
+    const pid = 4242;
+    const port = 43_133;
+    const threadId = ThreadId.make("thread-still-open");
+    const fs = FileSystem.layerNoop({
+      readFileString: (name) =>
+        Effect.succeed(
+          name.endsWith("/environ") ? `${PortScanner.AGENT_THREAD_ENV}=${threadId}\0` : "",
+        ),
+    });
+    const layer = layerProbeFailure(
+      () =>
+        Effect.gen(function* () {
+          if (blockNext) {
+            blockNext = false;
+            yield* Deferred.succeed(entered, undefined);
+            yield* Deferred.await(release);
+          }
+          return processOutput(`p${pid}\ncnode\nn127.0.0.1:${port}\n`);
+        }),
+      () => Promise.resolve(new Response("app", { headers: { "content-type": "text/html" } })),
+      fs,
+    );
+    yield* Effect.gen(function* () {
+      const scanner = yield* PortScanner.PortDiscovery;
+      const server = { pid, port, agent: { threadId } };
+      expect(yield* scanner.scan()).toMatchObject([server]);
+      blockNext = true;
+      const inFlight = yield* scanner.scan().pipe(Effect.forkChild({ startImmediately: true }));
+      yield* Deferred.await(entered);
+      const cleanup = yield* scanner
+        .stopThreadServers("thread-closed")
+        .pipe(
+          Effect.provideService(Scheduler.MaxOpsBeforeYield, 1),
+          Effect.forkChild({ startImmediately: true }),
+        );
+      const queued = yield* scanner.scan().pipe(Effect.forkChild({ startImmediately: true }));
+      yield* Deferred.succeed(release, undefined);
+      expect(yield* Fiber.join(inFlight)).toMatchObject([server]);
+      expect(yield* Fiber.join(queued)).toMatchObject([server]);
+      expect(yield* Fiber.join(cleanup)).toEqual([]);
+    }).pipe(Effect.provide(layer));
+  }),
+);
+
+effectIt.effect.each([
+  {
+    scenario: "an unmarked shell directly started the marked listener",
+    parent: 4200,
+    extra: "",
+    stop: true,
+  },
+  {
+    scenario: "the listener is not the unmarked leader's child",
+    parent: 1,
+    extra: "",
+    stop: false,
+  },
+  {
+    scenario: "an unrelated unmarked member shares the group",
+    parent: 4200,
+    extra: "4250 1 4200\n",
+    stop: false,
+  },
+])("on macOS, checks group ownership when $scenario", ({ parent, extra, stop }) => {
+  const port = 43_134;
+  const threadId = "thread-a";
+  const layer = layerScanner.pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        layerNoProc,
+        Layer.succeed(HostProcess.Platform, "darwin"),
+        Layer.succeed(ProcessRunner.ProcessRunner, {
+          run: ({ command, args }) => {
+            if (command === "lsof")
+              return Effect.succeed(processOutput(`p4242\ncnode\nn127.0.0.1:${port}\n`));
+            if (args[0] === "-A")
+              return Effect.succeed(processOutput(`4200 1 4200\n4242 ${parent} 4200\n${extra}`));
+            const marker = args.includes("-E")
+              ? ` PATH=/usr/bin ${PortScanner.AGENT_THREAD_ENV}=${threadId}`
+              : "";
+            return Effect.succeed(
+              processOutput(
+                args.includes("pid=,ppid=,command=")
+                  ? `4242 ${parent} node app.js${marker}\n`
+                  : `4200 /bin/sh -c node app.js\n4242 node app.js${marker}\n${extra ? "4250 /bin/sh\n" : ""}`,
+              ),
+            );
+          },
+        }),
+        FetchHttpClient.layer.pipe(
+          Layer.provide(
+            Layer.succeed(FetchHttpClient.Fetch, () =>
+              Promise.resolve(new Response("app", { headers: { "content-type": "text/html" } })),
+            ),
+          ),
+        ),
+      ),
+    ),
+  );
+  return Effect.gen(function* () {
+    const signal = vi.spyOn(ProcessGroup, "signalProcessGroup").mockImplementation(() => {
+      throw Object.assign(new Error("No such process"), { code: "ESRCH" });
+    });
+    yield* Effect.addFinalizer(() => Effect.sync(() => signal.mockRestore()));
+    const scanner = yield* PortScanner.PortDiscovery;
+    const stopped = yield* scanner.stopThreadServers(threadId);
+    if (stop) {
+      expect(stopped.map((server) => server.pid)).toEqual([4242]);
+      expect(signal).toHaveBeenCalledExactlyOnceWith(4200, "SIGTERM");
+    } else {
+      expect(stopped).toEqual([]);
+      expect(signal).not.toHaveBeenCalled();
+    }
+  }).pipe(Effect.scoped, Effect.provide(layer));
+});
+
 const AGENT_SERVER_SCRIPT = `
 const server = require("node:http").createServer((_, response) => {
   response.writeHead(200, { "content-type": "text/html" });
@@ -1028,13 +1153,23 @@ const isListening = (port: number) =>
   );
 
 effectIt.live.skipIf(HostProcess.Platform.defaultValue() === "win32")(
-  "stops a closed thread's background servers, and leaves another thread's in the same folder",
+  "stops a closed terminal's background server, and leaves another thread's in the same folder",
   () =>
     Effect.gen(function* () {
       const scanner = yield* PortScanner.PortDiscovery;
       const closing = yield* backgroundServer("thread-closing");
       const other = yield* backgroundServer("thread-other");
       expect(processGroup(closing.pid)).toBe(closing.pid);
+
+      const terminal = { threadId: "thread-closing", terminalId: "test-terminal" };
+      yield* scanner.registerTerminalProcesses({ ...terminal, processIds: [closing.pid] });
+      expect(yield* scanner.scan()).toContainEqual(
+        expect.objectContaining({
+          pid: closing.pid,
+          terminal,
+        }),
+      );
+      yield* scanner.unregisterTerminal(terminal);
 
       const stopped = yield* scanner.stopThreadServers("thread-closing");
 

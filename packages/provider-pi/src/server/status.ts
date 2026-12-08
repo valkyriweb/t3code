@@ -671,12 +671,14 @@ export const enrichPiSnapshot = (input: {
   HttpClient.HttpClient | ProviderLatestVersions.ProviderLatestVersions
 > => {
   const { snapshot, publishSnapshot } = input;
+  const skipVersionCheck = input.environment.PI_SKIP_VERSION_CHECK?.trim().toLowerCase();
   return enrichProviderSnapshotWithVersionAdvisory(snapshot, input.maintenanceCapabilities, {
     // Pi's own opt-out. A fork or custom build does not follow the published release's versions,
     // and its `update --self` cannot install that release.
-    enableProviderUpdateChecks: input.environment.PI_SKIP_VERSION_CHECK
-      ? false
-      : input.enableProviderUpdateChecks,
+    enableProviderUpdateChecks:
+      skipVersionCheck === "1" || skipVersionCheck === "true"
+        ? false
+        : input.enableProviderUpdateChecks,
   }).pipe(
     Effect.flatMap((enrichedSnapshot) => publishSnapshot(enrichedSnapshot)),
     Effect.catchCause((cause) =>

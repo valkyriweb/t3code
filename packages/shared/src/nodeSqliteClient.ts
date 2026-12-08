@@ -674,17 +674,19 @@ const CHECKPOINT_FRAMES = 1000;
 // Wait for a genuine write pause before forcing an F_FULLFSYNC catch-up checkpoint below
 // CHECKPOINT_FRAMES so active bursts coalesce repeated writes to hot B-tree pages in the WAL.
 const CHECKPOINT_IDLE_MS = 10_000;
+// Node's setTimeout replaces delays above the signed 32-bit maximum with 1 ms.
+const MAX_TIMEOUT_MS = 2_147_483_647;
 // If checkpoints fall behind constant writes, the writer checkpoints itself, delaying writes only.
 const WRITER_BACKSTOP_FRAMES = 10_000;
 
 const resolveCheckpointIdleMs = (override: number | undefined): number => {
   if (override !== undefined && Number.isFinite(override) && override >= 0) {
-    return Math.trunc(override);
+    return Math.min(Math.trunc(override), MAX_TIMEOUT_MS);
   }
   const raw = process.env.T3_SQLITE_CHECKPOINT_IDLE_MS;
   if (raw !== undefined && raw.trim() !== "") {
     const parsed = Number(raw);
-    if (Number.isFinite(parsed) && parsed >= 0) return Math.trunc(parsed);
+    if (Number.isFinite(parsed) && parsed >= 0) return Math.min(Math.trunc(parsed), MAX_TIMEOUT_MS);
   }
   return CHECKPOINT_IDLE_MS;
 };

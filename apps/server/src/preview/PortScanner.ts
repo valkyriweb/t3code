@@ -86,8 +86,8 @@ export class PortDiscovery extends Context.Service<
 >()("t3/preview/PortScanner/PortDiscovery") {}
 
 /**
- * Agents launch with this set to their thread, and every job they start inherits it, so a
- * server stays attributed after its launching shell exits or the agent settles.
+ * Agents and terminals launch with this set to their thread, so a server that inherits
+ * it stays attributed after its launching shell exits or the agent settles.
  */
 export const AGENT_THREAD_ENV = "T3CODE_THREAD_ID";
 
@@ -1310,10 +1310,7 @@ export const make = Effect.gen(function* PortDiscoveryMake() {
     Effect.map((result) => parseProcessTable(result.stdout)),
   );
 
-  /**
-   * Whether the whole group is the thread's, by environment alone (never arguments): each member carries the
-   * thread, or on macOS hides its environment (an Apple binary such as npm's `sh`), and one at least carries it.
-   */
+  /** Whether the whole group belongs to the thread, based on launch environment and group ancestry. */
   const groupIsThreads = Effect.fn("PortDiscovery.groupIsThreads")(function* (
     table: ReadonlyMap<number, ProcessTableRow>,
     group: number,
@@ -1335,8 +1332,13 @@ export const make = Effect.gen(function* PortDiscoveryMake() {
       else unmarked.push(row);
     }
     if (owned.size === 0) return false;
-    // A member with no environment (macOS hides Apple binaries' environments, such as npm's sh)
-    // counts only as the child of a member already known to be the thread's.
+    // macOS can hide an Apple shell's environment. Adopt a hidden group leader only
+    // if it directly started a marked member and every other member is marked.
+    const [leader] = unmarked;
+    if (hostPlatform === "darwin" && unmarked.length === 1 && leader?.pid === group) {
+      return members.some((row) => row.ppid === leader.pid && owned.has(row.pid));
+    }
+    // Any other unmarked member must descend from a marked member within the group.
     while (unmarked.length > 0) {
       const adopted = unmarked.filter((row) => owned.has(row.ppid));
       if (adopted.length === 0) return false;
@@ -1357,19 +1359,20 @@ export const make = Effect.gen(function* PortDiscoveryMake() {
     // A socket can outlive its cached owner. Wait for any in-flight scan before invalidating
     // that owner, so the /proc fallback confirms who holds it before a signal is sent.
     yield* scanSemaphore.withPermits(1)(
-      Ref.update(
-        socketOwnersRef,
-        (owners) => new Map([...owners].filter(([, owner]) => owner.pid !== input.pid)),
-      ),
+      Effect.gen(function* () {
+        yield* Ref.update(
+          socketOwnersRef,
+          (owners) => new Map([...owners].filter(([, owner]) => owner.pid !== input.pid)),
+        );
+        agentScanPending = true;
+        // Re-read the client's PID to confirm this is still a server owned by a thread.
+        yield* Ref.update(agentThreadsRef, (threads) => {
+          const next = new Map(threads);
+          next.delete(input.pid);
+          return next;
+        });
+      }),
     );
-    // The pid comes from a client, so only a server this scan attributes to a thread is signaled,
-    // from its environment as read now.
-    yield* Ref.update(agentThreadsRef, (threads) => {
-      const next = new Map(threads);
-      next.delete(input.pid);
-      return next;
-    });
-    agentScanPending = true;
     const listed = (yield* scanOnce()).some(
       (server) =>
         server.pid === input.pid &&
@@ -1444,8 +1447,12 @@ export const make = Effect.gen(function* PortDiscoveryMake() {
     if (hostPlatform === "win32") return [];
     // Every listener's environment is read again (after any scan in flight), since the thread's agent may have
     // settled and a server of this thread may have reused a pid read before.
-    yield* scanSemaphore.withPermits(1)(Ref.set(agentThreadsRef, new Map()));
-    agentScanPending = true;
+    yield* scanSemaphore.withPermits(1)(
+      Effect.gen(function* () {
+        agentScanPending = true;
+        yield* Ref.set(agentThreadsRef, new Map());
+      }),
+    );
     const owned = (yield* scanOnce()).filter(
       (server) =>
         server.pid !== null &&

@@ -4,6 +4,7 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import { CommandAvailability, WindowsShellEnvironment } from "@t3tools/shared/shell";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Path from "effect/Path";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- Observe the existing synchronous shell probe without launching the user's login shell.
 import * as NodeChildProcess from "node:child_process";
 import { assert, vi } from "vite-plus/test";
@@ -12,25 +13,43 @@ import { fixPath, refreshWindowsPath, resolveBaseDir } from "./os-jank.ts";
 
 vi.mock("node:child_process", { spy: true });
 
-effectIt.effect.each([
-  { electronVersion: "44.10.1", raw: undefined, expected: "/home/luke/.pi-desk" },
-  { electronVersion: "44.10.1", raw: "/sandbox", expected: "/sandbox" },
-  { electronVersion: undefined, raw: undefined, expected: "/home/luke/.t3" },
-])(
-  "discovers the fork desktop home without changing the standalone CLI default: $expected",
-  ({ electronVersion, raw, expected }) =>
-    Effect.gen(function* () {
-      const home = yield* resolveBaseDir(raw, {
-        execPath: "/Applications/Renamed.app/Contents/MacOS/T3 Code (Fork)",
-        electronVersion,
-      });
-      assert.equal(home, expected);
-    }).pipe(
-      Effect.provideService(HostProcess.HomeDirectory, "/home/luke"),
-      Effect.provideService(HostProcess.Platform, "darwin"),
-
-      Effect.provide(NodeServices.layer),
-    ),
+effectIt.effect("uses the bundled fork profile through a symlink to a renamed binary", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const home = yield* fs.makeTempDirectoryScoped();
+    const contents = path.join(home, "Moved.app", "Contents");
+    const macOS = path.join(contents, "MacOS");
+    const binary = path.join(macOS, "Renamed Electron");
+    const link = path.join(home, "t3");
+    const plist = path.join(contents, "Info.plist");
+    const writeBundleId = (id: string) =>
+      fs.writeFileString(
+        plist,
+        `<plist><dict><key>CFBundleIdentifier</key><string>${id}</string></dict></plist>`,
+      );
+    yield* fs.makeDirectory(macOS, { recursive: true });
+    yield* fs.writeFileString(binary, "");
+    yield* fs.symlink(binary, link);
+    yield* writeBundleId("dev.valkyriweb.pi-desk");
+    const bundled = { execPath: link, electronVersion: "44.10.1" };
+    const resolve = (raw: string | undefined, runtime = bundled) =>
+      resolveBaseDir(raw, runtime).pipe(Effect.provideService(HostProcess.HomeDirectory, home));
+    assert.equal(yield* resolve(undefined), path.join(home, ".pi-desk"));
+    assert.equal(yield* resolve("~/explicit"), path.join(home, "explicit"));
+    assert.equal(
+      yield* resolveBaseDir(undefined, { execPath: link, electronVersion: undefined }).pipe(
+        Effect.provideService(HostProcess.HomeDirectory, home),
+      ),
+      path.join(home, ".t3"),
+    );
+    yield* writeBundleId("com.t3tools.t3code");
+    assert.equal(yield* resolve(undefined), path.join(home, ".t3"));
+  }).pipe(
+    Effect.scoped,
+    Effect.provideService(HostProcess.Platform, "darwin"),
+    Effect.provide(NodeServices.layer),
+  ),
 );
 
 effectIt.effect("hydrates PATH when the desktop handoff is absent", () =>
