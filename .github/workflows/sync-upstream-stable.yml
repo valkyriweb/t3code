@@ -1,0 +1,33 @@
+name: Sync upstream stable
+
+on:
+  schedule:
+    - cron: "23 9 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: upstream-stable-sync
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+jobs:
+  propose-sync:
+    if: github.repository == 'valkyriweb/t3code' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: main
+          fetch-depth: 0
+          fetch-tags: false
+          token: ${{ secrets.SYNC_PUSH_TOKEN || github.token }}
+      - name: Propose upstream stable merge
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SYNC_PUSH_TOKEN: ${{ secrets.SYNC_PUSH_TOKEN }}
+        run: bash .github/scripts/sync-upstream-stable.sh
