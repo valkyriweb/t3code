@@ -25,7 +25,9 @@ jobs:
           ref: main
           fetch-depth: 0
           fetch-tags: false
+          token: ${{ secrets.SYNC_PUSH_TOKEN || github.token }}
       - name: Propose upstream stable merge
         env:
           GH_TOKEN: ${{ github.token }}
+          SYNC_PUSH_TOKEN: ${{ secrets.SYNC_PUSH_TOKEN }}
         run: bash .github/scripts/sync-upstream-stable.sh
