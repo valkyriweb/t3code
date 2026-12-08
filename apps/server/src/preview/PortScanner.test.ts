@@ -997,12 +997,16 @@ effectIt.effect("a scan queued during thread cleanup still sees other threads' s
       blockNext = true;
       const inFlight = yield* scanner.scan().pipe(Effect.forkChild({ startImmediately: true }));
       yield* Deferred.await(entered);
-      const cleanup = yield* scanner
-        .stopThreadServers("thread-closed")
-        .pipe(
-          Effect.provideService(Scheduler.MaxOpsBeforeYield, 1),
-          Effect.forkChild({ startImmediately: true }),
-        );
+      const cleanup = yield* scanner.stopThreadServers("thread-closed").pipe(
+        // Resume waiters during semaphore release, before cleanup can run anything
+        // outside the permit. The default dispatcher can hide this ordering bug.
+        Effect.provideService(Scheduler.Scheduler, {
+          executionMode: "async",
+          shouldYield: () => false,
+          makeDispatcher: () => ({ scheduleTask: (task) => task(), flush: () => {} }),
+        }),
+        Effect.forkChild({ startImmediately: true }),
+      );
       const queued = yield* scanner.scan().pipe(Effect.forkChild({ startImmediately: true }));
       yield* Deferred.succeed(release, undefined);
       expect(yield* Fiber.join(inFlight)).toMatchObject([server]);
