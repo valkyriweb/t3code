@@ -959,10 +959,25 @@ effectIt.effect.each(["linux-proc", "linux-lsof", "darwin"] as const)(
   },
 );
 
-/**
- * A real HTML server started the way `nohup <server> &` leaves one: its shell exits at once, so
- * it runs in a group of its own with no parent but init, carrying only the thread's environment.
- */
+const AGENT_SERVER_SCRIPT = `
+const server = require("node:http").createServer((_, response) => {
+  response.writeHead(200, { "content-type": "text/html" });
+  response.end("<html></html>");
+});
+server.listen(0, "127.0.0.1", () => {
+  process.stdout.write(process.pid + " " + server.address().port + "\\n");
+});
+`;
+
+const isRunning = (pid: number): boolean => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
 /**
  * A server in a process group of its own; with `sharedWith`, another process is in its group too: another
  * thread's, or (null) one with no environment at all.
