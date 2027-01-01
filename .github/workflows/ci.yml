@@ -378,7 +378,8 @@ jobs:
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.test != 'false' }}
     runs-on: ${{ github.repository == 'valkyriweb/t3code' && 'ubuntu-24.04' || 'blacksmith-8vcpu-ubuntu-2404' }}
-    timeout-minutes: 10
+    # The fork's hosted runner takes about 10 minutes here; upstream's larger runner is faster.
+    timeout-minutes: ${{ github.repository == 'valkyriweb/t3code' && 20 || 10 }}
     steps:
       - name: Checkout
         env:
