@@ -1,6 +1,6 @@
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- Identify the running Electron bundle during startup.
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- Identify the running Electron bundle during startup.
 import * as NodeFS from "node:fs";
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- The bundle probe is synchronous at startup.
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- The bundle probe is synchronous at startup.
 import * as NodePath from "node:path";
 
 export const FORK_DESKTOP_PRODUCT_NAME = "T3 Code (Fork)";

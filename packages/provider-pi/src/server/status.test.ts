@@ -1,6 +1,7 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
-import { ProviderDriverKind, ProviderInstanceId, type ServerProvider } from "@t3tools/contracts";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ServerProvider } from "@t3tools/contracts/server";
 import { makeProviderMaintenanceCapabilities } from "@t3tools/provider-core/server/maintenanceResolver";
 import * as ProviderLatestVersions from "@t3tools/provider-core/server/ProviderLatestVersions";
 import * as Cause from "effect/Cause";
@@ -369,6 +370,12 @@ describe("PiProvider", () => {
             ],
           },
           { provider: "anthropic", id: "claude-sonnet-4", reasoning: true },
+          {
+            provider: "anthropic",
+            api: "anthropic-messages",
+            id: "claude-opus-5-5",
+            reasoning: true,
+          },
         ],
       });
       const snapshot = yield* checkPiProviderStatus(settings).pipe(
@@ -395,6 +402,16 @@ describe("PiProvider", () => {
         descriptors("anthropic/claude-sonnet-4").map((descriptor) => descriptor.id),
         ["thinking"],
       );
+      assert.deepEqual(descriptors("anthropic/claude-opus-5-5")[1], {
+        id: "serviceTier",
+        label: "Service Tier",
+        type: "select",
+        options: [
+          { id: "default", label: "Standard", isDefault: true },
+          { id: "fast", label: "Fast" },
+        ],
+        currentValue: "default",
+      });
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 
